@@ -1,2 +1,59 @@
 # ytfind
-A YouTube search popup for Omarchy
+
+A YouTube search popup for Omarchy. Type, see thumbnails in a 3-column grid, and open a video in your browser.
+
+Unofficial project, not affiliated with YouTube or Google.
+
+## Install
+
+```bash
+git clone https://github.com/Bashir1204/ytfind.git
+cd ytfind
+./install.sh
+```
+
+## Omarchy 4
+
+`~/.config/hypr/bindings.lua`:
+
+```lua
+o.bind("SUPER + ALT + Y", "YouTube search", os.getenv("HOME") .. "/.local/bin/ytfind")
+```
+
+`~/.config/hypr/hyprland.lua`:
+
+```lua
+hl.window_rule({ match = { class = "io.bashir.ytfind" }, float = true, center = true })
+```
+
+## Omarchy 3
+
+`~/.config/hypr/bindings.conf`:
+
+```
+bindd = SUPER ALT, Y, YouTube search, exec, ~/.local/bin/ytfind
+windowrule = float, class:io.bashir.ytfind
+```
+
+## Keys
+
+- Enter: open the selected video, or YouTube search if none is selected
+- Arrows: press Down to enter the results, then move in any direction
+- Ctrl+Enter: open YouTube search
+- Esc: close
+
+## Notes
+
+Search uses `yt-dlp`, so no API key is needed. If it stops working, update with `sudo pacman -Syu`.
+
+## Uninstall
+
+```bash
+rm ~/.local/bin/ytfind ~/.local/share/applications/io.bashir.ytfind.desktop
+```
+
+Then remove the lines you added to the Hyprland config.
+
+## License
+
+MIT
