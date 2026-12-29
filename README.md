@@ -4,6 +4,9 @@ A YouTube search popup for Omarchy. Type, see thumbnails in a 3-column grid, and
 
 Unofficial project, not affiliated with YouTube or Google.
 
+<img width="1419" height="913" alt="image" src="https://github.com/user-attachments/assets/ed1ac4dd-84f5-4e6f-a56d-68564a7f9c26" />
+
+
 ## Install
 
 ```bash
