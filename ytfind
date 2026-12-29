@@ -1,0 +1,296 @@
+#!/usr/bin/python3
+"""ytfind: live YouTube search popup (GTK4 + yt-dlp)."""
+import json
+import subprocess
+import threading
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+APP_ID = "io.bashir.ytfind"
+RESULTS = 9
+COLUMNS = 3
+WIDTH, HEIGHT = 1208, 762  # same shape as the Omarchy app search
+THUMB_W, THUMB_H = 320, 180
+DELAY_MS = 500
+pool = ThreadPoolExecutor(max_workers=4)
+
+
+CSS = """
+window { background: #0f0f0f; color: #f1f1f1; border-radius: 0;
+         border-top: 4px solid #ff0000;
+         font-family: Roboto, Arial, sans-serif; }
+entry, entry:focus-within {
+  background: #121212; color: #f1f1f1; font-size: 18px; caret-color: #ff0000;
+  min-height: 46px; padding: 0 20px; border: 2px solid #3f3f3f;
+  border-radius: 999px; outline: none; box-shadow: none;
+}
+entry:focus-within { border-color: #ff0000; }
+button.go { background: #ff0000; color: white; border: none; box-shadow: none;
+            border-radius: 999px; padding: 0 24px; font-weight: bold; }
+button.go:hover { background: #cc0000; }
+flowbox { background: transparent; }
+flowboxchild { padding: 8px; border-radius: 16px; outline: none;
+               border: 2px solid transparent; }
+flowboxchild:hover { background: #272727; }
+flowboxchild:selected { background: rgba(255,0,0,0.18); color: #f1f1f1;
+                        border-color: #ff0000; }
+.thumb { background: #272727; border-radius: 12px; }
+.badge { background: rgba(0,0,0,0.85); color: white; font-size: 12px;
+         font-weight: bold; padding: 1px 6px; border-radius: 6px; margin: 8px; }
+.title { font-size: 15px; font-weight: bold; }
+.muted { color: #aaaaaa; font-size: 13px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.loader { min-width: 56px; min-height: 56px; border-radius: 50%;
+          border: 5px solid #f1f1f1; border-top-color: transparent;
+          animation: spin 0.8s linear infinite; }
+"""
+
+
+def load_style():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+
+def fit_to_screen():
+    """Shrink the window and thumbnails on small or scaled screens."""
+    global WIDTH, HEIGHT, THUMB_W, THUMB_H
+    monitors = Gdk.Display.get_default().get_monitors()
+    sizes = [monitors.get_item(i).get_geometry()
+             for i in range(monitors.get_n_items())]
+    if not sizes:
+        return
+    factor = min([1.0] + [min(g.width * 0.92 / WIDTH, g.height * 0.92 / HEIGHT)
+                          for g in sizes])
+    WIDTH, HEIGHT, THUMB_W, THUMB_H = (
+        int(v * factor) for v in (WIDTH, HEIGHT, THUMB_W, THUMB_H))
+
+
+def open_url(url):
+    Gio.AppInfo.launch_default_for_uri(url, None)
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="YouTube search")
+        self.set_default_size(WIDTH, HEIGHT)
+        self.set_decorated(False)
+        self.timer = None
+        self.generation = 0
+        self.proc = None
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(28)
+
+        self.entry = Gtk.SearchEntry(placeholder_text="Search YouTube")
+        self.entry.connect("changed", self.on_changed)
+        self.entry.connect("activate", self.on_enter)
+        self.status = Gtk.Label(xalign=0, label="Type to search")
+        self.status.add_css_class("muted")
+        self.list = Gtk.FlowBox(
+            min_children_per_line=COLUMNS, max_children_per_line=COLUMNS,
+            homogeneous=True, valign=Gtk.Align.START,
+            row_spacing=12, column_spacing=12)
+        self.list.connect("child-activated", self.on_row)
+        scroll = Gtk.ScrolledWindow(vexpand=True, child=self.list)
+
+        self.entry.set_hexpand(True)
+        button = Gtk.Button(label="Search")
+        button.add_css_class("go")
+        button.connect("clicked", lambda _button: self.open_search())
+        bar = Gtk.Box(spacing=10)
+        bar.append(self.entry)
+        bar.append(button)
+
+        self.loader = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+                              visible=False, can_target=False)
+        self.loader.add_css_class("loader")
+        results = Gtk.Overlay(child=scroll, vexpand=True)
+        results.add_overlay(self.loader)
+
+        for widget in (bar, self.status, results):
+            box.append(widget)
+        self.set_child(box)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.entry.set_key_capture_widget(self)
+        self.entry.grab_focus()
+
+    # ---- searching ----
+    def on_changed(self, entry):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        self.generation += 1
+        self.list.remove_all()
+        self.loader.set_visible(False)
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+        if len(entry.get_text().strip()) < 2:
+            self.status.set_label("Type to search")
+            return
+        self.status.set_label("")
+        self.loader.set_visible(True)
+        self.timer = GLib.timeout_add(DELAY_MS, self.start_search)
+
+    def start_search(self):
+        self.timer = None
+        query = self.entry.get_text().strip()
+        cmd = ["yt-dlp", "--flat-playlist", "-J", "--no-warnings",
+               f"ytsearch{RESULTS}:{query}"]
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+        except FileNotFoundError:
+            self.loader.set_visible(False)
+            self.status.set_label("yt-dlp is not installed: sudo pacman -S yt-dlp")
+            return False
+        threading.Thread(target=self.read_search,
+                         args=(self.proc, self.generation), daemon=True).start()
+        return False
+
+    def read_search(self, proc, generation):
+        try:
+            out, err = proc.communicate(timeout=30)
+            videos = json.loads(out).get("entries") or []
+            error = None
+        except Exception:
+            proc.kill()
+            videos, error = [], "Search failed. Check your connection, or press Enter."
+        GLib.idle_add(self.show_results, generation, videos, error)
+
+    def show_results(self, generation, videos, error):
+        if generation != self.generation:
+            return False  # the text changed, so these are old results
+        self.loader.set_visible(False)
+        for video in videos:
+            self.list.append(self.make_row(video, generation))
+        self.status.set_label(
+            error or ("↓ then arrows to choose a video, Enter to open it" if videos
+                      else "No results. Enter opens YouTube search"))
+        return False
+
+    def make_row(self, video, generation):
+        row = Gtk.FlowBoxChild()
+        row.url = f"https://www.youtube.com/watch?v={video['id']}"
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        frame = Gtk.Overlay(overflow=Gtk.Overflow.HIDDEN,
+                            halign=Gtk.Align.CENTER)
+        frame.set_child(Gtk.Box(width_request=THUMB_W, height_request=THUMB_H))
+        frame.add_css_class("thumb")
+        thumb = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
+        frame.add_overlay(thumb)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        title = Gtk.Label(label=video.get("title") or "", xalign=0, wrap=True,
+                          justify=Gtk.Justification.LEFT,
+                          wrap_mode=Pango.WrapMode.WORD_CHAR,
+                          lines=2, ellipsize=Pango.EllipsizeMode.END,
+                          max_width_chars=32)
+        details = [video.get("channel") or video.get("uploader") or ""]
+        if video.get("duration"):
+            m, s = divmod(int(video["duration"]), 60)
+            h, m = divmod(m, 60)
+            badge = Gtk.Label(label=f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}",
+                              halign=Gtk.Align.END, valign=Gtk.Align.END)
+            badge.add_css_class("badge")
+            frame.add_overlay(badge)
+        info = Gtk.Label(label=details[0], xalign=0, max_width_chars=32,
+                         ellipsize=Pango.EllipsizeMode.END)
+        info.add_css_class("muted")
+        title.add_css_class("title")
+        text.append(title)
+        text.append(info)
+        card.append(frame)
+        card.append(text)
+        row.set_child(card)
+        pool.submit(self.load_thumb, video["id"], thumb, generation)
+        return row
+
+    def load_thumb(self, video_id, picture, generation):
+        if generation != self.generation:
+            return
+        try:
+            url = f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"
+            with urllib.request.urlopen(url, timeout=10) as reply:
+                data = reply.read()
+            texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+        except Exception:
+            return
+        GLib.idle_add(picture.set_paintable, texture)
+
+    # ---- opening ----
+    def open_search(self):
+        query = self.entry.get_text().strip()
+        if query:
+            open_url("https://www.youtube.com/results?search_query="
+                     + urllib.parse.quote_plus(query))
+            self.close()
+
+    def on_row(self, _list, row):
+        open_url(row.url)
+        self.close()
+
+    def selected(self):
+        chosen = self.list.get_selected_children()
+        return chosen[0] if chosen else None
+
+    def on_enter(self, _entry):
+        row = self.selected()
+        if row:
+            self.on_row(self.list, row)
+        else:
+            self.open_search()
+
+    def on_key(self, _ctrl, key, _code, state):
+        if key == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK:
+            self.open_search()
+            return True
+        row = self.selected()
+        steps = {Gdk.KEY_Down: COLUMNS, Gdk.KEY_Up: -COLUMNS}
+        if row:  # before that, left and right move the text cursor
+            steps.update({Gdk.KEY_Left: -1, Gdk.KEY_Right: 1})
+        if key in steps:
+            if row:
+                index = row.get_index() + steps[key]
+            else:
+                index = 0 if key == Gdk.KEY_Down else -1
+            if index < 0:
+                self.list.unselect_all()
+                self.entry.grab_focus()
+            elif target := self.list.get_child_at_index(index):
+                self.list.select_child(target)
+                target.grab_focus()  # scrolls it into view
+            return True
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.on_enter(None)
+            return True
+        # other keys go to the search box (see set_key_capture_widget)
+        return False
+
+
+def activate(app):
+    window = app.get_active_window()
+    if not window:
+        load_style()
+        fit_to_screen()
+        window = Window(app)
+    window.present()
+
+
+app = Gtk.Application(application_id=APP_ID)
+app.connect("activate", activate)
+app.run()
