@@ -1,8 +1,16 @@
 # ytfind
 
-A YouTube search popup for Omarchy. Type, see thumbnails in a 3-column grid, and open a video in your browser.
+**find your next video without opening YouTube first**
 
-Unofficial project, not affiliated with YouTube or Google.
+Press a shortcut, start typing, and videos appear with large thumbnails, channel names and durations. Pick one with the arrow keys or mouse and it opens in your browser. Didn't find it? Press Enter without selecting anything to continue on YouTube with the same search.
+
+Results as you type, three per row
+Dark, red, video-site style with a loading spinner
+Keyboard-friendly, and Esc closes it
+Fits smaller and scaled screens automatically
+No API key or Google sign-in needed
+
+Built for Omarchy with GTK4 and yt-dlp. Unofficial project, not affiliated with YouTube or Google.
 
 <img width="1419" height="913" alt="image" src="https://github.com/user-attachments/assets/ed1ac4dd-84f5-4e6f-a56d-68564a7f9c26" />
 
